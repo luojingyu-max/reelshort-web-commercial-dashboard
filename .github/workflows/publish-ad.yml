@@ -1,0 +1,117 @@
+name: publish-ad-dashboard
+run-name: 'Publish /ad/ ${{ inputs.snapshot_sha }}'
+on:
+  workflow_dispatch:
+    inputs:
+      snapshot_sha:
+        description: 'Commit SHA of the encrypted snapshot on ad-snapshot'
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: publish-ad-dashboard
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Fetch the encrypted snapshot
+        env:
+          SNAPSHOT_SHA: ${{ inputs.snapshot_sha }}
+        run: |
+          git fetch --no-tags --depth=1 origin refs/heads/ad-snapshot
+          if [[ $(git rev-parse FETCH_HEAD) != "$SNAPSHOT_SHA" ]]; then
+            echo '::error::The requested commit is no longer the tip of ad-snapshot.'
+            exit 1
+          fi
+          git show FETCH_HEAD:snapshot.tgz.enc > "$RUNNER_TEMP/snapshot.tgz.enc"
+      - name: Build and verify the password-protected page
+        env:
+          DASH_PW: ${{ secrets.AD_DASH_PW }}
+        run: |
+          source_dir="$RUNNER_TEMP/ad-source"
+          mkdir "$source_dir"
+          node ci/dataenc.mjs decrypt "$RUNNER_TEMP/snapshot.tgz.enc" "$RUNNER_TEMP/snapshot.tgz"
+          tar -xzf "$RUNNER_TEMP/snapshot.tgz" -C "$source_dir"
+          node "$source_dir/publish/build_static.mjs" "$RUNNER_TEMP/ad-output"
+          node "$source_dir/publish/verify_dist.mjs" "$RUNNER_TEMP/ad-output/index.html"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: encrypted-ad-page
+          path: ${{ runner.temp }}/ad-output/index.html
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: encrypted-ad-page
+          path: ${{ runner.temp }}/ad-output
+      - name: Commit the encrypted page to the Pages source
+        env:
+          SNAPSHOT_SHA: ${{ inputs.snapshot_sha }}
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          for attempt in 1 2 3; do
+            git fetch --no-tags --depth=1 origin refs/heads/ad-snapshot
+            if [[ $(git rev-parse FETCH_HEAD) != "$SNAPSHOT_SHA" ]]; then
+              echo '::error::A newer snapshot arrived before publication.'
+              exit 1
+            fi
+            git fetch --no-tags --depth=1 origin refs/heads/main
+            git checkout --detach FETCH_HEAD
+            mkdir -p ad
+            cp "$RUNNER_TEMP/ad-output/index.html" ad/index.html
+            git add -- ad/index.html
+            if git diff --cached --quiet; then
+              exit 0
+            fi
+            git commit -m "chore(ad): publish snapshot $SNAPSHOT_SHA"
+            if git push origin HEAD:refs/heads/main; then
+              exit 0
+            fi
+            sleep 3
+          done
+          exit 1
+      - name: Request a Pages build and verify the live page
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # A commit made with GITHUB_TOKEN does not trigger branch-based Pages automatically.
+          gh api --method POST "repos/$GITHUB_REPOSITORY/pages/builds" --jq '.status'
+          pages_url=$(gh api "repos/$GITHUB_REPOSITORY/pages" --jq '.html_url')
+          expected="$RUNNER_TEMP/ad-output/index.html"
+          for attempt in {1..36}; do
+            if curl --fail --silent --show-error --max-time 10 \
+              "${pages_url%/}/ad/?run=$GITHUB_RUN_ID-$attempt" -o "$RUNNER_TEMP/ad-live.html" \
+              && cmp -s "$expected" "$RUNNER_TEMP/ad-live.html"; then
+              sha256sum "$expected"
+              echo "Published and verified: ${pages_url%/}/ad/" >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            sleep 10
+          done
+          echo '::error::The live /ad/ page did not match the generated page before the timeout.'
+          exit 1

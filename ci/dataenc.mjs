@@ -1,6 +1,7 @@
 // 数据静态加密工具(与 Worker 同方案:PBKDF2-SHA256/250k + AES-256-GCM,输出 base64(salt|iv|ct))
 // 用法:
 //   node dataenc.mjs encrypt <infile> <outfile.enc>     # 加密单个文件(种子/本地)
+//   node dataenc.mjs decrypt <infile.enc> <outfile>     # 解密单个文件
 //   node dataenc.mjs decrypt-all                         # 解密 data/*.enc 和 strategy.json.enc -> 明文(CI 构建前)
 // 密钥来自环境变量 DASH_PW。
 import fs from "fs";
@@ -35,6 +36,7 @@ async function decFile(enc, outp) {
 
 const [, , mode, a, b] = process.argv;
 if (mode === "encrypt") await encFile(a, b);
+else if (mode === "decrypt") await decFile(a, b);
 else if (mode === "decrypt-all") {
   for (const f of fs.readdirSync("data")) if (f.endsWith(".enc")) await decFile(`data/${f}`, `data/${f.slice(0, -4)}`);
   for (const f of fs.readdirSync(".")) if (f.endsWith(".json.enc")) await decFile(f, f.slice(0, -4));
