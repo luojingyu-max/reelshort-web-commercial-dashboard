@@ -1,0 +1,165 @@
+name: refresh-ad-data
+on:
+  schedule:
+    - cron: '7 11 * * *'
+    - cron: '37 * * * *'
+  workflow_dispatch:
+    inputs:
+      operation:
+        description: Rebuild Lark stages, refresh data, or verify source access
+        type: choice
+        options: [strategy, refresh, verify]
+        default: strategy
+
+permissions: {}
+concurrency:
+  group: refresh-ad-data
+  cancel-in-progress: false
+
+jobs:
+  refresh:
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || vars.AD_LARK_SYNC_ENABLED == 'true')
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    permissions:
+      contents: write
+      actions: write
+    env:
+      TZ: Asia/Shanghai
+      AD_WORKDIR: ${{ runner.temp }}/ad-refresh
+      AD_PYTHON: python3
+      AD_REQUIRE_SR_TLS: '1'
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '22'
+          package-manager-cache: false
+      - name: Open the current encrypted snapshot and refresh code
+        id: snapshot
+        env:
+          DASH_PW: ${{ secrets.AD_DASH_PW }}
+          AD_ETL_KEY: ${{ secrets.AD_ETL_KEY }}
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -p "$AD_WORKDIR"
+          git fetch --no-tags --depth=1 origin refs/heads/ad-snapshot
+          echo "sha=$(git rev-parse FETCH_HEAD)" >> "$GITHUB_OUTPUT"
+          git show FETCH_HEAD:snapshot.tgz.enc > "$RUNNER_TEMP/page-input.enc"
+          git show FETCH_HEAD:runtime.tgz.enc > "$RUNNER_TEMP/runtime-input.enc"
+          node ci/dataenc.mjs decrypt "$RUNNER_TEMP/page-input.enc" "$RUNNER_TEMP/page-input.tgz"
+          DASH_PW="$AD_ETL_KEY" node ci/dataenc.mjs decrypt "$RUNNER_TEMP/runtime-input.enc" "$RUNNER_TEMP/runtime-input.tgz"
+          tar -xzf "$RUNNER_TEMP/page-input.tgz" -C "$AD_WORKDIR"
+          tar -xzf "$RUNNER_TEMP/runtime-input.tgz" -C "$AD_WORKDIR"
+          rm -f -- "$RUNNER_TEMP/page-input.tgz" "$RUNNER_TEMP/runtime-input.tgz"
+      - name: Read Lark strategy nodes and actions
+        id: strategy
+        working-directory: ${{ env.AD_WORKDIR }}
+        env:
+          AD_LARK_APP_ID: ${{ secrets.AD_LARK_APP_ID }}
+          AD_LARK_APP_SECRET: ${{ secrets.AD_LARK_APP_SECRET }}
+        run: |
+          set -euo pipefail
+          python3 publish/sync_lark_stages.py strategy_nodes.json --status "$RUNNER_TEMP/lark-status"
+          echo "status=$(cat "$RUNNER_TEMP/lark-status")" >> "$GITHUB_OUTPUT"
+      - name: Select refresh mode
+        id: route
+        env:
+          SCHEDULE: ${{ github.event.schedule }}
+          OPERATION: ${{ inputs.operation }}
+          CLOUD_DATA_ENABLED: ${{ vars.AD_CLOUD_DATA_ENABLED }}
+        run: |
+          mode="${OPERATION:-strategy}"
+          if [[ "$SCHEDULE" == '7 11 * * *' && "$CLOUD_DATA_ENABLED" == true ]]; then mode=daily; fi
+          echo "mode=$mode" >> "$GITHUB_OUTPUT"
+      - name: Recalculate stages using the latest verified data snapshot
+        if: steps.route.outputs.mode == 'strategy' && steps.strategy.outputs.status == 'changed'
+        working-directory: ${{ env.AD_WORKDIR }}
+        run: python3 publish/strategy_rebuild.py rebuild
+      - name: Install the data source dependencies
+        if: steps.route.outputs.mode != 'strategy'
+        run: python3 -m pip install 'PyMySQL[rsa]==1.2.4' 'openpyxl==3.1.5'
+      - name: Verify cloud access to the data sources
+        if: steps.route.outputs.mode != 'strategy'
+        working-directory: ${{ env.AD_WORKDIR }}
+        env:
+          AD_SR_CONFIG: ${{ secrets.AD_SR_CONFIG }}
+          AD_MBP_CONFIG: ${{ secrets.AD_MBP_CONFIG }}
+        run: |
+          set -euo pipefail
+          umask 077
+          printf '%s' "${AD_SR_CONFIG:?StarRocks config missing}" > "$HOME/.rs_sr_env"
+          printf '%s' "${AD_MBP_CONFIG:?MBP config missing}" > "$HOME/.rs_mbp.json"
+          unset AD_SR_CONFIG AD_MBP_CONFIG
+          python3 - <<'PY'
+          import datetime as dt
+          import json
+          import mbp
+          import sr
+          try:
+              sr.q("select 1", tries=1)
+          except Exception as e:
+              raise SystemExit("StarRocks cloud access failed (" + type(e).__name__ + ")") from None
+          print("StarRocks cloud access verified")
+          day = (dt.date.today() - dt.timedelta(days=1)).isoformat()
+          try:
+              status, raw = mbp.fetch(mbp.load(), day, day)
+          except Exception as e:
+              raise SystemExit("MBP request failed (" + type(e).__name__ + ")") from None
+          if status != 200:
+              raise SystemExit("MBP cloud request returned HTTP " + str(status))
+          data = json.loads(raw)
+          if data.get("code") not in (0, 200, None) or not mbp._rows_of(data):
+              raise SystemExit("MBP did not return authenticated report rows; check the token and access")
+          print("MBP authenticated report verified")
+          PY
+      - name: Refresh data, rebuild stage cohorts, and scan anomalies
+        if: steps.route.outputs.mode == 'daily' || steps.route.outputs.mode == 'refresh'
+        working-directory: ${{ env.AD_WORKDIR }}
+        env:
+          MODE: ${{ steps.route.outputs.mode }}
+        run: |
+          set -euo pipefail
+          export AD_SOURCE_LOG="$RUNNER_TEMP/ad-source.log"
+          python3 publish/validate_refresh.py save "$RUNNER_TEMP/previous-dates.json"
+          python3 publish/cloud_seed.py
+          if ! bash publish/refresh_data.sh > "$AD_SOURCE_LOG" 2>&1; then
+            echo '::error::Data refresh failed before publishing. See the encrypted diagnostics artifact.'
+            exit 1
+          fi
+          python3 publish/validate_refresh.py "$MODE" "$RUNNER_TEMP/previous-dates.json"
+          python3 "$GITHUB_WORKSPACE/ci/anomaly_watch.py" --sr "$PWD/export/web_band.csv" --log "$RUNNER_TEMP/ad-anomalies.json" >> "$AD_SOURCE_LOG" 2>&1
+      - name: Publish the verified snapshot through the Pages Action
+        if: steps.route.outputs.mode == 'daily' || steps.route.outputs.mode == 'refresh' || (steps.route.outputs.mode == 'strategy' && steps.strategy.outputs.status == 'changed')
+        working-directory: ${{ env.AD_WORKDIR }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DASH_PW: ${{ secrets.AD_DASH_PW }}
+          AD_ETL_KEY: ${{ secrets.AD_ETL_KEY }}
+          AD_CHECKOUT_REPO: ${{ github.workspace }}
+          AD_EXPECTED_SNAPSHOT: ${{ steps.snapshot.outputs.sha }}
+        run: bash publish/deploy.sh
+      - name: Encrypt failure diagnostics
+        if: failure()
+        id: diagnostics
+        env:
+          DASH_PW: ${{ secrets.AD_ETL_KEY }}
+        run: |
+          if [[ -s "$RUNNER_TEMP/ad-source.log" ]]; then
+            node ci/dataenc.mjs encrypt "$RUNNER_TEMP/ad-source.log" "$RUNNER_TEMP/ad-source.log.enc"
+            echo 'ready=true' >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/upload-artifact@v6
+        if: failure() && steps.diagnostics.outputs.ready == 'true'
+        with:
+          name: encrypted-refresh-diagnostics
+          path: ${{ runner.temp }}/ad-source.log.enc
+          retention-days: 7
+      - name: Remove local credentials and plaintext inputs
+        if: always()
+        run: |
+          rm -f -- "$HOME/.rs_sr_env" "$HOME/.rs_mbp.json" "$RUNNER_TEMP/ad-source.log" "$RUNNER_TEMP/ad-anomalies.json"
+          rm -rf -- "$AD_WORKDIR"

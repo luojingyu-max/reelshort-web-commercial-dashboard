@@ -15,7 +15,7 @@
     python3 ci/anomaly_watch.py 2026-10-01 2026-10-08   # 扫区间
 输出:stdout 报告 + ci/anomaly_log.json(累积,供播报/复盘)
 """
-import openpyxl, glob, os, re, json, sys, collections, datetime, warnings
+import argparse, csv, openpyxl, glob, os, re, json, sys, collections, datetime, warnings
 warnings.simplefilter("ignore")
 
 ARC = os.path.expanduser("~/rs-web-dashboard/bi_archive")
@@ -177,13 +177,37 @@ def scan(SRC, target, known_bad):
             "anom_rev_renew": anom([h for h in hits if h["stage"] == "续订"]),
             "hits": hits, "sku_hits": sku_hits}
 
+def load_sr(path):
+    data = collections.defaultdict(list)
+    complete_through = (datetime.date.today() - datetime.timedelta(days=1)).isoformat()
+    with open(path, newline="", encoding="utf-8") as file:
+        for row in csv.DictReader(file):
+            day = row["dt"]
+            if day > complete_through:
+                continue
+            sku = row["sku_type"]
+            stage = "非订阅" if sku == "金币" else row["stage"]
+            data[day].append({"sku": sku + " " + row["price"], "price": row["price"],
+                              "country": row["country"], "stage": stage if stage != "未知" else "全部",
+                              "rev": float(row["gross_amt"]), "uv": int(row["orders"])})
+    return {day: rows for day, rows in data.items()
+            if len({row["country"] for row in rows} - {"others", "ALL", "", "未知"}) > 2}
+
+
 def main():
-    SRC = load_all()
+    parser = argparse.ArgumentParser(description="档位 × 国家日度异常监控")
+    parser.add_argument("dates", nargs="*")
+    parser.add_argument("--sr", help="读取每日 StarRocks 档位 × 国家导出")
+    parser.add_argument("--log", default=LOG)
+    config = parser.parse_args()
+    SRC = load_sr(config.sr) if config.sr else load_all()
     days = sorted(SRC)
+    if not days:
+        raise SystemExit("没有完整的档位 × 国家数据")
     # 已确认的异常日,不参与基线
-    log = json.load(open(LOG)) if os.path.exists(LOG) else {}
+    log = json.load(open(config.log)) if os.path.exists(config.log) else {}
     known_bad = set(log.get("_confirmed_bad", ["2026-10-07", "2026-10-08"]))
-    args = [a for a in sys.argv[1:] if re.match(r"\d{4}-\d\d-\d\d", a)]
+    args = [a for a in config.dates if re.match(r"\d{4}-\d\d-\d\d", a)]
     if len(args) == 2:
         tg = [d for d in days if args[0] <= d <= args[1]]
     elif len(args) == 1:
@@ -223,8 +247,8 @@ def main():
                 sh["base_uv"], sh["base_rev"], sh["uv_mult"], sh["countries"]))
     log.setdefault("_confirmed_bad", sorted(known_bad))
     for r in out: log[r["date"]] = r
-    json.dump(log, open(LOG, "w"), ensure_ascii=False, indent=1)
-    print("\n已写入 %s" % LOG)
+    json.dump(log, open(config.log, "w"), ensure_ascii=False, indent=1)
+    print("\n已写入 %s" % config.log)
     return out
 
 if __name__ == "__main__":
