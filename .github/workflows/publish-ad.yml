@@ -22,12 +22,13 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v6
         with:
           node-version: '22'
+          package-manager-cache: false
       - name: Fetch the encrypted snapshot
         env:
           SNAPSHOT_SHA: ${{ inputs.snapshot_sha }}
@@ -48,7 +49,7 @@ jobs:
           tar -xzf "$RUNNER_TEMP/snapshot.tgz" -C "$source_dir"
           node "$source_dir/publish/build_static.mjs" "$RUNNER_TEMP/ad-output"
           node "$source_dir/publish/verify_dist.mjs" "$RUNNER_TEMP/ad-output/index.html"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: encrypted-ad-page
           path: ${{ runner.temp }}/ad-output/index.html
@@ -63,8 +64,8 @@ jobs:
       contents: write
       pages: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v7
         with:
           name: encrypted-ad-page
           path: ${{ runner.temp }}/ad-output
