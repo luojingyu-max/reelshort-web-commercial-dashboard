@@ -6,9 +6,9 @@ on:
   workflow_dispatch:
     inputs:
       operation:
-        description: Rebuild Lark stages, refresh data, or verify source access
+        description: Check Lark for changes, rebuild stages, refresh data, or verify source access
         type: choice
-        options: [strategy, refresh, verify]
+        options: [check, strategy, refresh, verify]
         default: strategy
 
 permissions: {}
@@ -73,10 +73,11 @@ jobs:
           CLOUD_DATA_ENABLED: ${{ vars.AD_CLOUD_DATA_ENABLED }}
         run: |
           mode="${OPERATION:-strategy}"
+          if [[ "$mode" == check ]]; then mode=strategy; fi
           if [[ "$SCHEDULE" == '7 11 * * *' && "$CLOUD_DATA_ENABLED" == true ]]; then mode=daily; fi
           echo "mode=$mode" >> "$GITHUB_OUTPUT"
       - name: Recalculate stages using the latest verified data snapshot
-        if: steps.route.outputs.mode == 'strategy' && (github.event_name == 'workflow_dispatch' || steps.strategy.outputs.status == 'changed')
+        if: steps.route.outputs.mode == 'strategy' && (inputs.operation == 'strategy' || steps.strategy.outputs.status == 'changed')
         working-directory: ${{ env.AD_WORKDIR }}
         run: python3 publish/strategy_rebuild.py rebuild
       - name: Install the data source dependencies
@@ -133,7 +134,7 @@ jobs:
           python3 publish/validate_refresh.py "$MODE" "$RUNNER_TEMP/previous-dates.json"
           python3 "$GITHUB_WORKSPACE/ci/anomaly_watch.py" --sr "$PWD/export/web_band.csv" --log "$RUNNER_TEMP/ad-anomalies.json" >> "$AD_SOURCE_LOG" 2>&1
       - name: Publish the verified snapshot through the Pages Action
-        if: steps.route.outputs.mode == 'daily' || steps.route.outputs.mode == 'refresh' || (steps.route.outputs.mode == 'strategy' && (github.event_name == 'workflow_dispatch' || steps.strategy.outputs.status == 'changed'))
+        if: steps.route.outputs.mode == 'daily' || steps.route.outputs.mode == 'refresh' || (steps.route.outputs.mode == 'strategy' && (inputs.operation == 'strategy' || steps.strategy.outputs.status == 'changed'))
         working-directory: ${{ env.AD_WORKDIR }}
         env:
           GH_TOKEN: ${{ github.token }}
