@@ -26,7 +26,7 @@ jobs:
       actions: write
     env:
       TZ: Asia/Shanghai
-      AD_WORKDIR: ${{ runner.temp }}/ad-refresh
+      AD_WORKDIR: ${{ github.workspace }}/.ad-refresh
       AD_PYTHON: python3
       AD_REQUIRE_SR_TLS: '1'
     steps:
@@ -76,7 +76,7 @@ jobs:
           if [[ "$SCHEDULE" == '7 11 * * *' && "$CLOUD_DATA_ENABLED" == true ]]; then mode=daily; fi
           echo "mode=$mode" >> "$GITHUB_OUTPUT"
       - name: Recalculate stages using the latest verified data snapshot
-        if: steps.route.outputs.mode == 'strategy' && steps.strategy.outputs.status == 'changed'
+        if: steps.route.outputs.mode == 'strategy' && (github.event_name == 'workflow_dispatch' || steps.strategy.outputs.status == 'changed')
         working-directory: ${{ env.AD_WORKDIR }}
         run: python3 publish/strategy_rebuild.py rebuild
       - name: Install the data source dependencies
@@ -133,7 +133,7 @@ jobs:
           python3 publish/validate_refresh.py "$MODE" "$RUNNER_TEMP/previous-dates.json"
           python3 "$GITHUB_WORKSPACE/ci/anomaly_watch.py" --sr "$PWD/export/web_band.csv" --log "$RUNNER_TEMP/ad-anomalies.json" >> "$AD_SOURCE_LOG" 2>&1
       - name: Publish the verified snapshot through the Pages Action
-        if: steps.route.outputs.mode == 'daily' || steps.route.outputs.mode == 'refresh' || (steps.route.outputs.mode == 'strategy' && steps.strategy.outputs.status == 'changed')
+        if: steps.route.outputs.mode == 'daily' || steps.route.outputs.mode == 'refresh' || (steps.route.outputs.mode == 'strategy' && (github.event_name == 'workflow_dispatch' || steps.strategy.outputs.status == 'changed'))
         working-directory: ${{ env.AD_WORKDIR }}
         env:
           GH_TOKEN: ${{ github.token }}
