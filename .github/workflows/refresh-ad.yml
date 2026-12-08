@@ -80,6 +80,23 @@ jobs:
         if: steps.route.outputs.mode == 'strategy' && (inputs.operation == 'strategy' || steps.strategy.outputs.status == 'changed')
         working-directory: ${{ env.AD_WORKDIR }}
         run: python3 publish/strategy_rebuild.py rebuild
+      - name: Detect a snapshot whose Pages delivery needs a retry
+        id: delivery
+        if: steps.route.outputs.mode == 'strategy' && inputs.operation != 'strategy' && steps.strategy.outputs.status == 'unchanged'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SNAPSHOT_SHA: ${{ steps.snapshot.outputs.sha }}
+        run: |
+          set -euo pipefail
+          runs=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow publish-ad.yml \
+            --limit 50 --json displayTitle,status,conclusion)
+          if jq -e --arg title "Publish /ad/ $SNAPSHOT_SHA" \
+            'any(.[]; .displayTitle == $title and (.conclusion == "success" or .status != "completed"))' \
+            <<< "$runs" >/dev/null; then
+            echo 'The current snapshot is published or awaiting Pages delivery.'
+          else
+            echo 'retry=true' >> "$GITHUB_OUTPUT"
+          fi
       - name: Install the data source dependencies
         if: steps.route.outputs.mode != 'strategy'
         run: python3 -m pip install 'PyMySQL[rsa]==1.2.4' 'openpyxl==3.1.5'
@@ -134,7 +151,7 @@ jobs:
           python3 publish/validate_refresh.py "$MODE" "$RUNNER_TEMP/previous-dates.json"
           python3 "$GITHUB_WORKSPACE/ci/anomaly_watch.py" --sr "$PWD/export/web_band.csv" --log "$RUNNER_TEMP/ad-anomalies.json" >> "$AD_SOURCE_LOG" 2>&1
       - name: Publish the verified snapshot through the Pages Action
-        if: steps.route.outputs.mode == 'daily' || steps.route.outputs.mode == 'refresh' || (steps.route.outputs.mode == 'strategy' && (inputs.operation == 'strategy' || steps.strategy.outputs.status == 'changed'))
+        if: steps.route.outputs.mode == 'daily' || steps.route.outputs.mode == 'refresh' || (steps.route.outputs.mode == 'strategy' && (inputs.operation == 'strategy' || steps.strategy.outputs.status == 'changed' || steps.delivery.outputs.retry == 'true'))
         working-directory: ${{ env.AD_WORKDIR }}
         env:
           GH_TOKEN: ${{ github.token }}
